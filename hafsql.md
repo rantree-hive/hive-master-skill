@@ -32,14 +32,24 @@ const pool = new Pool({
 
 async function query<T = any>(sql: string, params: unknown[] = [], timeoutMs = 15000): Promise<T[]> {
   const client = await pool.connect();
+  let broken = false;
   try {
-    await client.query(`SET statement_timeout = ${timeoutMs}`); // per query, not global
-    return (await client.query(sql, params)).rows;
+    // SET LOCAL only works inside a transaction; both statements go in one round trip
+    await client.query(`BEGIN READ ONLY; SET LOCAL statement_timeout = ${Number(timeoutMs)}`);
+    const { rows } = await client.query(sql, params);
+    await client.query("COMMIT");
+    return rows;
+  } catch (err) {
+    // End the transaction before reuse; if that fails, drop the connection
+    try { await client.query("ROLLBACK"); } catch { broken = true; }
+    throw err;
   } finally {
-    client.release();
+    client.release(broken);
   }
 }
 ```
+
+**A plain `SET statement_timeout` is silently ignored here.** The instance sits behind a transaction-mode pooler, so the `SET` and your query can land on different backends and the query runs with the server default (45s, checked 2026-12-26). Passing `statement_timeout` as a `Pool` option fails with `unsupported startup parameter`.
 
 **It is a shared node.** Always filter on an indexed column plus a time bound (Section 4), cache results on your side, and don't retry on `max_client_conn` errors, since that means the server is at capacity. For production traffic, add a retry for transient errors (`ECONNRESET`, `terminated`) and a circuit breaker. The hafsql-hive skill has a complete pool setup.
 
@@ -273,6 +283,8 @@ LEFT JOIN hivemind_app.hive_category_data hcd ON hcd.id = hp.category_id
 WHERE ha.name = $1;
 ```
 
+`hivemind_app.hive_accounts` no longer has a `haf_id` column (checked 2026-12-26). To join it to `hafd.accounts`, use `name`, which has a unique index.
+
 `hive_accounts_info_view.post_count` counts **all** authored content, replies included. For root posts only, use `SELECT COUNT(*) FROM hafsql.comments WHERE author = $1 AND parent_author = ''`.
 
 This is also the reliable source for reputation. `condenser_api.get_accounts` on HAFAH-backed nodes returns `reputation: 0` and `comment_count: 0`.
@@ -301,6 +313,8 @@ Filtering on an unindexed column (`memo LIKE '%x%'`, JSONB fields, casts) over a
 | `hafsql.operation_types` / `hafsql.operations` | `relation does not exist` | `hafsql.haf_operation_types` / `hafsql.haf_operations` |
 | `to_json(payload)` on custom_json | `column "payload" does not exist` | `hafsql.to_json(json)` |
 | Filtering time in JS after a big fetch | Slow; LIMIT cuts off the range | `id_from_timestamp` in WHERE (Section 4) |
+| Plain `SET statement_timeout` | Ignored, queries run up to 45s | `SET LOCAL` inside a transaction (Section 1) |
+| Joining `hive_accounts` on `haf_id` | `column ha.haf_id does not exist` | Join on `name` (Section 10) |
 | `voter = ANY(long array)` | Bitmap scan timeout | One query per voter, in parallel |
 | `id_from_timestamp` on `hafsql.comments` | Wrong rows | Filter on `created` |
 | 7-day window on reward tables | Rewards for posts from the previous week | 30-day window (Section 5) |
